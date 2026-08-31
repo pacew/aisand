@@ -69,3 +69,16 @@ they are small. The bulk of the apt cost is libgl1's own tree
 (libgl1-mesa-dri, libllvm15), and libgl1 is required. Caveat if
 trimming anyway: ldd shows direct DT_NEEDED only, so anything dlopened
 at runtime would not appear in that list.
+
+named mounts: "mounts": ["ai"] in either config file, resolved through
+host_path_for_mount() in the script. A project opts in for AVAILABILITY,
+not access control -- nothing in /ai needs hiding from other projects;
+the point is that a project with no need for a network filesystem never
+pays for one being unreachable. Names not paths is a secondary property
+(the README tells the assistant to edit aisand.json for packages, so a
+path-valued key would let it widen its own sandbox in a file the user is
+used to seeing it change). Unavailable mounts warn and are omitted
+rather than blocking the launch. Checked via /proc/self/mountinfo, not
+stat, so an unreachable server costs seconds instead of hanging -- this
+bit me twice, touching /ai from off the home network hung the Claude UI.
+Only defined name so far is ai -> /ai.

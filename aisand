@@ -44,7 +44,7 @@ Usage: cd /path/to/git/repo && aisand [claude-options...]
                         delete the memory volume for those projects (default: .)
 
 Every-project packages live in $USER_CONFIG
-Per-project packages, pip packages, and ports live in ./aisand.json
+Per-project packages, pip packages, mounts, and ports live in ./aisand.json
 EOF
 }
 
@@ -78,6 +78,44 @@ show_packages() {
       (if ($pip | length) > 0 then "  pip:", ($pip[] | "    " + .) else empty end)
     end
   ' "$file"
+}
+
+# Named mounts. A config file asks for a NAME; only this function decides what
+# path that name means.
+#
+# The reason a project opts in at all is availability, not access control:
+# these are network filesystems, and a project that never needs one should
+# never be exposed to it being slow or unreachable. Nothing here is a secret
+# from other projects.
+#
+# Names rather than paths is a cheap second property, not the motivation. Since
+# the README invites the assistant to edit aisand.json for packages, config
+# edits by the assistant are routine; a path-valued key would let it name any
+# host directory in the one file the user is used to seeing it change. Adding a
+# name means editing this script.
+host_path_for_mount() {
+  case "$1" in
+    ai) echo /ai ;;
+    *)
+      echo "Error: unknown mount name: $1" >&2
+      echo "Known names: ai" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# Where $1 is mounted from, or empty if it is not a mountpoint. Reads
+# /proc/self/mountinfo rather than stat()ing the path, because the path may be
+# an unreachable network mount and touching it would block. autofs entries are
+# ignored: an idle automount trigger is not the filesystem we want.
+#
+# mountinfo puts a lone "-" between the fixed fields and the fstype, so scan
+# for it rather than assuming a field number.
+mount_source_of() {
+  awk -v target="$1" '
+    { for (i = 7; i <= NF; i++) if ($i == "-") break
+      if ($5 == target && $(i + 1) != "autofs") { print $(i + 2) " (" $(i + 1) ")"; exit } }
+  ' /proc/self/mountinfo
 }
 
 # Memory volume name for a project directory. Must match what the launch path
@@ -240,6 +278,8 @@ PROJECT_CONFIG="$REPO_ROOT/aisand.json"
 #   $PROJECT_CONFIG         (./aisand.json, hand-edited, may be committed)
 #     extra_packages : apt packages wanted only in this project
 #     pip_packages   : Python packages for a venv at /opt/venv
+#     mounts         : names of extra host directories to expose; see
+#                      host_path_for_mount for the fixed name→path table
 #     html_port      : int, forwarded as -p N:N (host → container, same port)
 #     ssl_port       : int, ditto
 #
@@ -250,6 +290,7 @@ PROJECT_CONFIG="$REPO_ROOT/aisand.json"
 # user-level Python dep would be installed into every project's image.
 EXTRA_PACKAGES=""
 PIP_PACKAGES=""
+MOUNT_NAMES=""
 HTML_PORT=""
 SSL_PORT=""
 
@@ -261,7 +302,50 @@ if [ ${#CONFIG_FILES[@]} -gt 0 ]; then
   need_jq
   EXTRA_PACKAGES="$(jq -rs 'map(.extra_packages // []) | add | unique | join(" ")' "${CONFIG_FILES[@]}")"
   PIP_PACKAGES="$(jq -rs 'map(.pip_packages   // []) | add | unique | join(" ")' "${CONFIG_FILES[@]}")"
+  MOUNT_NAMES="$(jq -rs 'map(.mounts         // []) | add | unique | join(" ")' "${CONFIG_FILES[@]}")"
 fi
+
+# Resolve requested mounts. Mounts are a runtime concern, so unlike the package
+# lists they do not feed the image tag — nothing needs rebuilding when one
+# changes.
+#
+# `mounts` is an opt-in to a dependency, not an access control. The point is
+# that a project which never needs a network filesystem should never pay for
+# one being slow or unreachable, so only projects that ask get anywhere near
+# it.
+#
+# An unavailable mount is a warning, not an error: the container launches with
+# the path simply absent from its root. That is better than the two
+# alternatives. Refusing to launch would make an unrelated network outage block
+# work that mostly does not need the mount, and binding the path anyway would
+# hand the container an empty directory — the assistant would see nothing and
+# anything it wrote would land on the local disk under the trigger point
+# instead of on the server, which is silent and worse than missing.
+EXTRA_MOUNTS=()
+MOUNT_DESCRIPTIONS=()
+for name in $MOUNT_NAMES; do
+  path="$(host_path_for_mount "$name")"
+
+  # Bounded, because the path may be an autofs trigger for a server that is not
+  # reachable from wherever this laptop currently is. Touching it forces the
+  # automount when the server IS reachable — needed because an idle trigger
+  # looks identical to an absent filesystem in mountinfo — while the timeout
+  # keeps an away-from-home launch to a short pause rather than a hang.
+  SOURCE="$(mount_source_of "$path")"
+  if [ -z "$SOURCE" ]; then
+    printf 'Trying to mount %s (5 second timeout)...' "$path"
+    timeout 5 ls "$path" > /dev/null 2>&1 || true
+    SOURCE="$(mount_source_of "$path")"
+    if [ -n "$SOURCE" ]; then echo " ok"; else echo " unavailable"; fi
+  fi
+
+  if [ -n "$SOURCE" ]; then
+    EXTRA_MOUNTS+=(-v "$path:$path")
+    MOUNT_DESCRIPTIONS+=("$name: $path <- $SOURCE")
+  else
+    MOUNT_DESCRIPTIONS+=("$name: $path UNAVAILABLE, omitted -- container has no $path")
+  fi
+done
 
 if [ -f "$PROJECT_CONFIG" ]; then
   HTML_PORT="$(jq -r '.html_port // empty' "$PROJECT_CONFIG")"
@@ -293,6 +377,9 @@ echo "Image:         $IMAGE_TO_USE"
 echo "Memory volume: $MEMORY_VOLUME"
 [ -n "$EXTRA_PACKAGES" ] && echo "Extra pkgs:    $EXTRA_PACKAGES"
 [ -n "$PIP_PACKAGES" ] && echo "Pip pkgs:      $PIP_PACKAGES (venv at /opt/venv, first on PATH)"
+for d in "${MOUNT_DESCRIPTIONS[@]}"; do
+  echo "Extra mount:   $d"
+done
 [ -n "$HTML_PORT" ] && echo "HTML port:     $HTML_PORT (host → container)"
 [ -n "$SSL_PORT" ]  && echo "SSL port:      $SSL_PORT (host → container)"
 echo ""
@@ -480,6 +567,7 @@ docker run --rm -it \
   -v "$REPO_ROOT:$REPO_ROOT" \
   -v "$MEMORY_VOLUME:$HOME/.claude" \
   "${GITCONFIG_MOUNT[@]}" \
+  "${EXTRA_MOUNTS[@]}" \
   "${PORT_FLAGS[@]}" \
   "${SSL_CERT_MOUNTS[@]}" \
   "$IMAGE_TO_USE" \

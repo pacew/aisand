@@ -87,6 +87,7 @@ uses the same format and can also declare Python packages and ports:
 {
   "extra_packages": ["libgl1", "admesh"],
   "pip_packages": ["build123d", "trimesh"],
+  "mounts": ["ai"],
   "html_port": 9999,
   "ssl_port": 9443
 }
@@ -107,11 +108,43 @@ unpinned `numpy` requirement and silently skips installing a current one.
 The venv lives in an image layer, so `pip install` inside a running container
 will fail — add the package to `aisand.json` and relaunch instead.
 
+## Sharing a directory with the container
+
+By default a container sees exactly one thing on your filesystem: the repo you launched it from. `mounts` widens that, by *name*:
+
+```json
+{ "mounts": ["ai"] }
+```
+
+Currently one name is defined: `ai` -> `/ai`.
+
+**Why a project opts in.** These are network filesystems. A project that never needs one shouldn't be exposed to it being slow or unreachable, so only projects that ask go anywhere near it. This is about availability, not secrecy — omitting the key costs you nothing but the mount.
+
+**Why names rather than paths.** A cheap second property rather than the motivation. The README invites the assistant to edit `aisand.json` when it needs a package, so config edits by the assistant are routine; a path-valued key would let it name any host directory in the one file you're used to seeing it change. The name-to-path table lives in `host_path_for_mount` in the `aisand` script, so adding a name is a deliberate act outside any project.
+
+**If a mount isn't available, the container launches without it.** The path is simply absent from the container's root, and the banner says so:
+
+```
+Extra mount:   ai: /ai UNAVAILABLE, omitted -- container has no /ai
+```
+
+Refusing to launch would let an unrelated network outage block work that mostly doesn't need the mount. Binding the path anyway would be worse still: the container would get an empty directory, and anything written there would land on your local disk under the trigger point instead of on the server — silently.
+
+Availability is checked by reading `/proc/self/mountinfo` rather than stat-ing the path, since stat on an unreachable network mount blocks. When the path isn't currently mounted, a bounded `timeout 5 ls` tries to fire the automounter first, because an idle automount trigger and an absent filesystem look identical in `mountinfo`. So a launch at home after an idle period still gets the mount, and a launch away from that network pauses a few seconds rather than hanging. The pause is announced, so it doesn't read as a freeze:
+
+```
+Trying to mount /ai (5 second timeout)... unavailable
+```
+
+The mount is read-write, at the same path inside the container as outside. Options come from the host mount — notably, an NFS export mounted `noexec` stays `noexec` in the container, so scripts there need `bash /path/script.sh` rather than `./script.sh`.
+
+Be clear-eyed about what this gives up. The container's view is no longer bounded by the repo, and everything reachable through the mount is readable and writable by a process you are assuming may be prompt-injected. Mount a machine you'd be willing to reinstall, not one you'd be upset to lose.
+
 ## If you are Claude Code running inside aisand
 
 This section is addressed to you, the assistant, not to the human.
 
-You are running inside an aisand container. The git repository you were launched from is the only part of the user's filesystem you can see, and it is bind-mounted read-write. Everything else — the host home directory, other projects, SSH keys — is not present. The container is destroyed when the session ends.
+You are running inside an aisand container. The git repository you were launched from is bind-mounted read-write, and normally it is the only part of the user's filesystem you can see — the host home directory, other projects, SSH keys are not present. A project may also declare `mounts` in `aisand.json`, in which case those directories are visible too; the launch banner lists them. Do not add a name to `mounts` yourself. Unlike packages, it widens what the sandbox can reach, so it is the user's decision to make, not a dependency for you to declare. The container is destroyed when the session ends.
 
 **You cannot install packages yourself.** You are not root, so `apt-get install` will fail. The system Python is marked externally-managed (PEP 668), and when a project uses `pip_packages` the venv at `/opt/venv` is a read-only image layer, so `pip install` will fail too. This is by design, not a misconfiguration to route around.
 
