@@ -163,10 +163,36 @@ Being liberal about this is fine. The package list exists to record what the pro
 
 - `aisand shell` / `sh` / `bash` — interactive shell in the sandbox instead of Claude Code. Arguments are passed to bash.
 - `aisand add PKG...` / `aisand delete PKG...` / `aisand list` — manage the every-project package list.
-- `aisand rebuild` — rebuild the Docker image, then launch Claude Code. Use after editing the Dockerfile or to pick up updates to the base image.
+- `aisand rebuild` — rebuild the base image from scratch, then launch Claude Code. This is how you pick up a new Claude Code release (and with it, new models) — the CLI can't update itself inside the container. Run it once from any project; the others rebuild their package layers automatically on next launch.
 - `aisand prune` — remove all aisand images. Memory volumes are kept; images rebuild themselves, memory can't be regenerated.
 - `aisand memory` — list memory volumes with the project they belong to, size, and creation date. The current project is marked `*`.
 - `aisand forget [PATH...]` — delete the memory volume for those projects (default: the current directory). There is deliberately no `--all`; to wipe everything, read `aisand memory` and use `docker volume rm`.
+
+## Guarding against running Claude on the host by accident
+
+`claude-guard` refuses to start host Claude Code in a directory that looks like an aisand project, and tells you the command you meant instead:
+
+```
+claude-guard: refusing to run host Claude Code in /home/pace/inode
+              ./aisand.json is present
+
+  Run it in the sandbox:   aisand --resume
+  Or override the guard:   HOST_CLAUDE=1 claude --resume
+```
+
+Install it by shadowing the real `claude`:
+
+```bash
+ln -s ~/aisand/claude-guard ~/bin/claude
+```
+
+`$HOME/bin` must precede `$HOME/.local/bin` in `PATH`, or the real `claude` is found first and the guard never runs. Debian's stock `~/.profile` prepends them in the order that produces the opposite result, so check with `type -a claude`.
+
+Two signals, cheapest first: an `aisand.json` in the current directory, or an existing memory volume for it, meaning aisand has actually been run there. The second matters more than it sounds — a project only needs `aisand.json` if it wants extra packages, so most sandboxed projects don't have one.
+
+The aisand repo itself is exempt, resolved from the script's own location so the exception needs no configuration. You can't develop the sandbox from inside it.
+
+This is not a security control. It's trivially bypassed, deliberately: `HOST_CLAUDE=1` is an environment variable rather than a flag purely so it can never collide with an option Claude Code adds later. The point is to catch a habit, not an adversary.
 
 ## More
 

@@ -1,0 +1,71 @@
+#!/bin/bash
+# Refuse to start host Claude Code in a project that belongs in a sandbox.
+#
+# Symlink it over the real thing:
+#
+#     ln -s ~/aisand/claude-guard ~/bin/claude
+#
+# and make sure $HOME/bin precedes $HOME/.local/bin in PATH, or the real
+# claude will be found first and this never runs.
+#
+# This is NOT a security control. It is trivially bypassed and meant to be.
+# It exists because typing `claude` out of habit in a project whose entire
+# point is that the assistant runs contained is an easy mistake to make and
+# an unpleasant one to discover afterwards.
+set -e
+
+REAL_CLAUDE="$HOME/.local/bin/claude"
+
+if [ ! -x "$REAL_CLAUDE" ]; then
+  echo "claude-guard: $REAL_CLAUDE not found or not executable" >&2
+  exit 1
+fi
+
+# Escape hatch. An environment variable rather than a flag, so it can never
+# collide with an option the real claude adds later.
+if [ -n "${HOST_CLAUDE:-}" ]; then
+  exec "$REAL_CLAUDE" "$@"
+fi
+
+# The aisand repo itself is the one project that must run on the host: you
+# cannot develop the sandbox from inside it, since aisand refuses to run
+# nested. Resolving this from the script's own location means the exception
+# needs no configuration and cannot go stale.
+AISAND_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [ "$PWD" = "$AISAND_DIR" ]; then
+  exec "$REAL_CLAUDE" "$@"
+fi
+
+REASON=""
+
+# Definite signal, and free to check.
+if [ -f ./aisand.json ]; then
+  REASON="./aisand.json is present"
+
+# Most aisand projects need no extra packages and so have no aisand.json. A
+# memory volume means aisand has actually been run here, which is the better
+# signal — it just costs a round trip to the docker daemon, so it is only
+# consulted when the cheap check misses. Gated on .git because aisand only
+# runs in a repository root.
+#
+# The volume name is duplicated from memory_volume_for() in ./aisand. If those
+# ever diverge this check silently stops firing, which fails open — acceptable
+# for a convenience guard, but the two should be kept in step.
+elif [ -e .git ] && command -v docker > /dev/null 2>&1; then
+  VOLUME="aisand-$(printf '%s' "$(basename "$PWD")" | tr -c 'a-zA-Z0-9._-' '_')"
+  VOLUME="$VOLUME-$(printf '%s' "$PWD" | sha256sum | cut -c1-8)-memory"
+  if docker volume inspect "$VOLUME" > /dev/null 2>&1; then
+    REASON="aisand has been run here before ($VOLUME)"
+  fi
+fi
+
+if [ -z "$REASON" ]; then
+  exec "$REAL_CLAUDE" "$@"
+fi
+
+echo "claude-guard: refusing to run host Claude Code in $PWD"
+echo "              $REASON"
+echo ""
+echo "  Run it in the sandbox:   aisand${*:+ $*}"
+echo "  Or override the guard:   HOST_CLAUDE=1 claude${*:+ $*}"
+exit 1

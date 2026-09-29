@@ -352,6 +352,24 @@ if [ -f "$PROJECT_CONFIG" ]; then
   SSL_PORT="$(jq -r '.ssl_port  // empty' "$PROJECT_CONFIG")"
 fi
 
+# Base image first, because the derived tag below depends on its ID.
+#
+# `rebuild` exists mostly to pick up a new Claude Code, and a plain docker build
+# will not do that: the RUN npm install layer is cached by instruction text, and
+# derived images keep the old layers alive, so the build "succeeds" and hands
+# back the same old CLI. --no-cache forces the npm install to rerun; --pull
+# refreshes debian:bookworm-slim while we are at it.
+if [ "$REBUILD" -eq 1 ]; then
+  echo "Rebuilding base Docker image from scratch..."
+  docker build --no-cache --pull -f "$DOCKERFILE" -t "$IMAGE_TAG" "$SCRIPT_DIR"
+elif ! docker image inspect "$IMAGE_TAG" > /dev/null 2>&1; then
+  echo "Building base Docker image (this takes a minute)..."
+  docker build -f "$DOCKERFILE" -t "$IMAGE_TAG" "$SCRIPT_DIR"
+else
+  echo "Using cached base image"
+fi
+BASE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE_TAG")"
+
 # If either package list is non-empty, layer them onto the shared base image in
 # a derivative image tagged by a hash of the package sets themselves. Every
 # project asking for the same packages therefore shares one image, and editing
@@ -359,12 +377,17 @@ fi
 # there is nothing to invalidate. jq's `unique` has already sorted and deduped
 # both lists, so the hash does not depend on the order packages were added in.
 #
-# One hash over both lists, not one per list: the image is a function of the
-# pair, so two hashes would name something that does not exist. The newline
-# keeps apt=[x],pip=[] distinct from apt=[],pip=[x].
+# One hash over everything the image is a function of: the base image and both
+# lists. Two hashes would name something that does not exist. The newlines
+# keep apt=[x],pip=[] distinct from apt=[],pip=[x].
+#
+# The base ID matters: without it, rebuilding the base (for a new Claude Code)
+# leaves every project on its old derived image, since the package lists — and
+# so the tag — are unchanged. With it, a new base names new derived tags and
+# each project rebuilds its layer on next launch. Old ones are left for prune.
 DERIVED_IMAGE=""
 if [ -n "$EXTRA_PACKAGES" ] || [ -n "$PIP_PACKAGES" ]; then
-  DERIVED_IMAGE="aisand-pkgs-$(printf '%s\n%s' "$EXTRA_PACKAGES" "$PIP_PACKAGES" \
+  DERIVED_IMAGE="aisand-pkgs-$(printf '%s\n%s\n%s' "$BASE_ID" "$EXTRA_PACKAGES" "$PIP_PACKAGES" \
     | sha256sum | cut -c1-12)"
 fi
 IMAGE_TO_USE="${DERIVED_IMAGE:-$IMAGE_TAG}"
@@ -384,21 +407,6 @@ done
 [ -n "$SSL_PORT" ]  && echo "SSL port:      $SSL_PORT (host → container)"
 echo ""
 
-if [ "$REBUILD" -eq 1 ]; then
-  echo "Removing base image: $IMAGE_TAG"
-  docker image rm "$IMAGE_TAG" 2>/dev/null || true
-  if [ -n "$DERIVED_IMAGE" ]; then
-    echo "Removing derived image: $DERIVED_IMAGE"
-    docker image rm "$DERIVED_IMAGE" 2>/dev/null || true
-  fi
-fi
-
-if ! docker image inspect "$IMAGE_TAG" > /dev/null 2>&1; then
-  echo "Building base Docker image (this takes a minute)..."
-  docker build -f "$DOCKERFILE" -t "$IMAGE_TAG" "$SCRIPT_DIR"
-else
-  echo "Using cached base image"
-fi
 
 # The tag encodes the package sets, so mere existence means it is current. The
 # labels record the human-readable lists, so `docker image inspect` (or
