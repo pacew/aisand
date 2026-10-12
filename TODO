@@ -1,3 +1,43 @@
+DONE (2026-10-11): DeepSeek as a second model provider, selected by the
+invoked name. DeepSeek serves the Anthropic Messages API natively at
+https://api.deepseek.com/anthropic and publishes a Claude Code guide, so
+this needed no proxy and no image change -- only the ANTHROPIC_BASE_URL /
+ANTHROPIC_AUTH_TOKEN / model-mapping variables, which the launcher had
+been withholding by forwarding a fixed env list into docker run. Two ways
+in, one code path: `aisand-deepseek` is a committed symlink to the
+`aisand` script and the invoked basename picks the provider, so the two
+commands cannot drift; AISAND_PROVIDER overrides either. Rejected: a
+host-side proxy (needs --add-host, a daemon to keep running, and a route
+from the container to the host -- against the grain of "nothing can
+connect to it"), and an in-container proxy (must be baked into the image,
+since the container cannot install anything, then paid for on every
+launch, to translate between two protocols one of which DeepSeek already
+speaks).
+
+The model mapping is the part that bites. Claude Code's default is Opus,
+and DeepSeek's endpoint maps claude-opus* -> deepseek-v4-pro, billed at
+Pro pricing, so a bare base-url-and-token switch would quietly bill Pro
+for the Flash model the user asked for. All four ANTHROPIC_DEFAULT_*_MODEL
+slots are therefore set from ONE knob, AISAND_DEEPSEEK_MODEL (default
+`deepseek-flash[1m]`), with AISAND_DEEPSEEK_FAST_MODEL (default
+`deepseek-flash`) for the haiku and subagent slots -- separate precisely
+so that switching the main model up cannot drag subagents onto Pro
+pricing. Naming: the usable id is `deepseek-flash`, the model being
+DeepSeek-V4.1-Flash; `deepseek-v4-flash` is a retired alias still served
+by the same model, so "v41-flash" is not a thing to type.
+
+UNVERIFIED at the time of writing (no docker on the machine used to make
+the change): (1) whether Claude Code's customApiKeyResponses prompt fires
+for ANTHROPIC_AUTH_TOKEN -- the entrypoint seeds that list from the host's
+~/.claude.json, which knows the Anthropic key and not the DeepSeek one, and
+if the prompt does appear it will reappear every launch because $HOME is
+tmpfs; (2) that `deepseek-flash[1m]` is accepted through /anthropic rather
+than only through /chat/completions. Both are one launch from an answer.
+What WAS verified, against a docker stub, is the launch path: both
+providers' banners, the exact -e list for each, the absence of DeepSeek
+variables in an Anthropic session, the two missing-key errors, a bogus
+AISAND_PROVIDER, the model override, and `aisand-deepseek shell -c true`.
+
 DONE (2026-08-14): aisand prune no longer touches memory volumes. It
 removes images only, which are wholly derivable from the Dockerfile
 plus the config files. Memory deletion moved to an explicit "aisand

@@ -15,7 +15,7 @@ A motivated attacker who guesses what you're working on (your language, your fra
 `aisand` is a small wrapper that runs Claude Code inside a Docker container so this concern is bounded instead of paralyzing:
 
 - The container can see exactly one thing on your filesystem: the git repo you launched it from.
-- The only credential it has is your Anthropic API key.
+- The only credential it has is your model API key — Anthropic's, or DeepSeek's if you launch it with `aisand-deepseek`.
 - It can reach the internet outbound, but nothing can connect *to* it.
 - It's destroyed when you exit. A persistent volume keeps Claude's memory between sessions.
 
@@ -41,6 +41,15 @@ aisand
 
 That launches Claude Code inside the container, in your project directory, with `--dangerously-skip-permissions` — the container, not Claude Code's permission prompts, is the trust boundary here. Any extra arguments are passed straight through to `claude`, so `aisand --model sonnet` and `aisand -c` work as you'd expect.
 
+To send the prompts to DeepSeek's cloud model instead, install the second command name and its key, and use `aisand-deepseek` wherever you would have used `aisand`:
+
+```bash
+ln -s ~/aisand/aisand-deepseek ~/bin/aisand-deepseek
+export DEEPSEEK_API_KEY="sk-..."
+```
+
+See [Using DeepSeek instead of Anthropic](#using-deepseek-instead-of-anthropic) for what that does and does not change.
+
 For a plain shell instead, use `aisand shell` (or `sh`, or `bash`). It has a red `SB` prompt marker so it's obvious you're in the sandbox. Arguments after `shell` go to bash, so `aisand sh -c pytest` runs a one-shot command in the sandbox.
 
 When you exit (`Ctrl+D`), the container is destroyed. Your project files and Claude's memory (`~/.claude/`) persist on the host.
@@ -62,6 +71,32 @@ Anything that touches credentials or external systems — `git push`, deploying,
 ## Two terminals at once
 
 `aisand shell` in a second terminal on the same project shares the project mount and memory volume, so you can have Claude in one terminal and `pytest` (or a build, or a shell) in another.
+
+## Using DeepSeek instead of Anthropic
+
+`aisand-deepseek` is the same sandbox with the prompts going to DeepSeek's cloud model rather than Anthropic's:
+
+```bash
+export DEEPSEEK_API_KEY="sk-..."   # put this in ~/.bashrc or ~/.zshrc
+cd ~/projects/my-project
+aisand-deepseek
+```
+
+It is `aisand` under a second name — a symlink committed to the repository, so the invoked name is the only difference and the two cannot drift the way a copied wrapper could. Install it the same way:
+
+```bash
+ln -s ~/aisand/aisand-deepseek ~/bin/aisand-deepseek
+```
+
+Everything composes as you'd expect: `aisand-deepseek shell`, `aisand-deepseek rebuild`, `--resume`, and arguments passed through to `claude`. `AISAND_PROVIDER=deepseek aisand` does the same thing without the second name, and `AISAND_PROVIDER=anthropic aisand-deepseek` gets you back. Claude's memory lives in the per-project volume rather than per provider, so `--resume` under one continues a conversation started under the other.
+
+**No proxy is involved.** DeepSeek serves the Anthropic Messages API itself at `https://api.deepseek.com/anthropic`, so Claude Code talks to it directly once a few environment variables are set. That matters here specifically: the container is non-root with a read-only Python venv, so a proxy *could not* be installed at runtime — it would have to be baked into the image and paid for on every launch. A proxy on the host would need `--add-host` and a daemon kept running, and would hand the container a route to your machine that [the threat model](IMPLEMENTATION.md) goes out of its way not to provide. Instead the container reaches `api.deepseek.com` the way it reaches any other site — outbound only — and nothing about the filesystem boundary changes.
+
+**Which model you get.** `AISAND_DEEPSEEK_MODEL` defaults to `deepseek-flash[1m]`: DeepSeek-V4.1-Flash with the 1M-token context variant. That is the model's current id — `deepseek-v4-flash` is a retired alias for the same thing, so "v41-flash" is not something you can ask the API for. `AISAND_DEEPSEEK_FAST_MODEL`, default `deepseek-flash`, is what the haiku slot and subagents use.
+
+The mapping is the one part worth understanding, because the obvious configuration bills the wrong model. Claude Code's own default is Opus, and DeepSeek's endpoint maps `claude-opus*` to `deepseek-v4-pro` — so pointing at the DeepSeek URL without also overriding the model slots would quietly run the expensive one. aisand sets all four slots from the two variables above, which leaves `AISAND_DEEPSEEK_MODEL` as the only thing that decides. `--model` still passes through, taking DeepSeek ids rather than Claude ones.
+
+**Credentials.** The DeepSeek key becomes the container's only credential, in place of the Anthropic one. The filesystem boundary is identical; what changes is whose servers see your prompts and your code.
 
 ## Extra packages
 

@@ -43,8 +43,22 @@ Usage: cd /path/to/git/repo && aisand [claude-options...]
        aisand forget [PATH...]
                         delete the memory volume for those projects (default: .)
 
+       aisand-deepseek [claude-options...]
+                        identical, but sends the prompts to DeepSeek's
+                        Anthropic-compatible API instead of Anthropic's
+
 Every-project packages live in $USER_CONFIG
 Per-project packages, pip packages, mounts, and ports live in ./aisand.json
+
+Environment:
+  ANTHROPIC_API_KEY  Anthropic key; required by the default provider
+  DEEPSEEK_API_KEY   DeepSeek key; required by the deepseek provider
+  AISAND_PROVIDER    anthropic (default) or deepseek. The name this script is
+                     invoked under selects it too: aisand-deepseek is a
+                     symlink to aisand and means AISAND_PROVIDER=deepseek.
+  AISAND_DEEPSEEK_MODEL, AISAND_DEEPSEEK_FAST_MODEL
+                     DeepSeek model ids for the main and fast slots
+                     (defaults: deepseek-flash[1m], deepseek-flash)
 EOF
 }
 
@@ -259,11 +273,70 @@ if [ ! -e .git ]; then
   exit 1
 fi
 
-if [ -z "$ANTHROPIC_API_KEY" ]; then
-  echo "Error: ANTHROPIC_API_KEY not set in environment"
-  echo "Set it with: export ANTHROPIC_API_KEY=\"sk-ant-...\""
-  exit 1
-fi
+# Which API the prompts go to. The invoked name selects the default, so that
+# `aisand-deepseek` -- a symlink to this script, committed to the repo -- is the
+# same program with a different endpoint. A copied wrapper could drift from the
+# thing it wraps; a name cannot.
+#
+# DeepSeek needs no proxy: https://api.deepseek.com/anthropic speaks the
+# Anthropic Messages API directly, so this is environment plumbing rather than
+# protocol translation. See README.md.
+case "$(basename "$0")" in
+  *aisand-deepseek) PROVIDER_DEFAULT=deepseek ;;
+  *)                PROVIDER_DEFAULT=anthropic ;;
+esac
+PROVIDER="${AISAND_PROVIDER:-$PROVIDER_DEFAULT}"
+
+# Model ids are DeepSeek's, not Anthropic's. `deepseek-flash` is the id
+# DeepSeek-V4.1-Flash is served under -- `deepseek-v4-flash` is a retired alias
+# for the same model -- and `[1m]` is the 1M-token context variant their Claude
+# Code guide recommends for the main model. The guide uses the plain id for the
+# fast slots, which is also what you want there: the haiku slot and subagents
+# should not ride a Pro bill just because the main model was switched up.
+DEEPSEEK_MODEL="${AISAND_DEEPSEEK_MODEL:-deepseek-flash[1m]}"
+DEEPSEEK_FAST_MODEL="${AISAND_DEEPSEEK_FAST_MODEL:-deepseek-flash}"
+
+PROVIDER_ENV=()
+case "$PROVIDER" in
+  anthropic)
+    if [ -z "$ANTHROPIC_API_KEY" ]; then
+      echo "Error: ANTHROPIC_API_KEY not set in environment"
+      echo "Set it with: export ANTHROPIC_API_KEY=\"sk-ant-...\""
+      exit 1
+    fi
+    PROVIDER_ENV=(-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY")
+    PROVIDER_DESC="anthropic"
+    ;;
+  deepseek)
+    if [ -z "$DEEPSEEK_API_KEY" ]; then
+      echo "Error: DEEPSEEK_API_KEY not set in environment"
+      echo "Set it with: export DEEPSEEK_API_KEY=\"sk-...\""
+      echo "(the deepseek provider needs the DeepSeek key, not the Anthropic one)"
+      exit 1
+    fi
+    # The four *_MODEL mappings are not cosmetic. Claude Code's default model is
+    # Opus, and DeepSeek's endpoint maps claude-opus* to deepseek-v4-pro, billed
+    # at Pro pricing -- so a bare base-url-and-token switch would quietly bill
+    # Pro for the Flash model this provider exists to select. Setting every slot
+    # leaves AISAND_DEEPSEEK_MODEL as the only thing that decides.
+    PROVIDER_ENV=(
+      -e ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+      -e ANTHROPIC_AUTH_TOKEN="$DEEPSEEK_API_KEY"
+      -e ANTHROPIC_MODEL="$DEEPSEEK_MODEL"
+      -e ANTHROPIC_DEFAULT_OPUS_MODEL="$DEEPSEEK_MODEL"
+      -e ANTHROPIC_DEFAULT_SONNET_MODEL="$DEEPSEEK_MODEL"
+      -e ANTHROPIC_DEFAULT_HAIKU_MODEL="$DEEPSEEK_FAST_MODEL"
+      -e CLAUDE_CODE_SUBAGENT_MODEL="$DEEPSEEK_FAST_MODEL"
+      -e CLAUDE_CODE_EFFORT_LEVEL=max
+      -e CLAUDE_CODE_AUTO_COMPACT_WINDOW=786432
+    )
+    PROVIDER_DESC="deepseek -> https://api.deepseek.com/anthropic"
+    ;;
+  *)
+    echo "Error: AISAND_PROVIDER must be 'anthropic' or 'deepseek', not '$PROVIDER'"
+    exit 1
+    ;;
+esac
 
 REPO_ROOT="$(pwd)"
 REPO_NAME_SAFE="$(printf '%s' "$(basename "$REPO_ROOT")" | tr -c 'a-zA-Z0-9._-' '_')"
@@ -396,6 +469,7 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo "aisand: Claude Code Sandbox"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "Repository:    $REPO_ROOT"
+echo "Model API:     $PROVIDER_DESC"
 echo "Image:         $IMAGE_TO_USE"
 echo "Memory volume: $MEMORY_VOLUME"
 [ -n "$EXTRA_PACKAGES" ] && echo "Extra pkgs:    $EXTRA_PACKAGES"
@@ -568,7 +642,7 @@ docker run --rm -it \
   -w "$REPO_ROOT" \
   -e HOME="$HOME" \
   -e USER="$USER" \
-  -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
+  "${PROVIDER_ENV[@]}" \
   -e AISAND_CLAUDE_CONFIG="$CLAUDE_CONFIG" \
   -v "$PASSWD_FILE:/etc/passwd:ro" \
   -v "$GROUP_FILE:/etc/group:ro" \
