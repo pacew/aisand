@@ -151,9 +151,14 @@ By default a container sees exactly one thing on your filesystem: the repo you l
 { "mounts": ["ai"] }
 ```
 
-Currently one name is defined: `ai` -> `/ai`.
+Currently defined:
 
-**Why a project opts in.** These are network filesystems. A project that never needs one shouldn't be exposed to it being slow or unreachable, so only projects that ask go anywhere near it. This is about availability, not secrecy — omitting the key costs you nothing but the mount.
+- `ai` -> `/ai` (network)
+- `home-network` -> `~/home-network` (local)
+
+A *local* mount is a plain directory on this disk. It skips the availability machinery below and only has to exist. For local mounts the opt-in is real access control: the directory is outside the repo on purpose.
+
+**Why a project opts in.** For network mounts: A project that never needs one shouldn't be exposed to it being slow or unreachable, so only projects that ask go anywhere near it. This is about availability, not secrecy — omitting the key costs you nothing but the mount.
 
 **Why names rather than paths.** A cheap second property rather than the motivation. The README invites the assistant to edit `aisand.json` when it needs a package, so config edits by the assistant are routine; a path-valued key would let it name any host directory in the one file you're used to seeing it change. The name-to-path table lives in `host_path_for_mount` in the `aisand` script, so adding a name is a deliberate act outside any project.
 

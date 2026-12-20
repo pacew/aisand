@@ -97,10 +97,14 @@ show_packages() {
 # Named mounts. A config file asks for a NAME; only this function decides what
 # path that name means.
 #
-# The reason a project opts in at all is availability, not access control:
-# these are network filesystems, and a project that never needs one should
-# never be exposed to it being slow or unreachable. Nothing here is a secret
-# from other projects.
+# The reason a project opts in to a network mount is availability, not access
+# control: a project that never needs one should never be exposed to it being
+# slow or unreachable. Local mounts are the other case: plain directories on
+# this disk, opted into because they ARE outside the repo, so for those the
+# name is the access control.
+#
+# Output is "KIND PATH". network: checked via mountinfo and probed with a
+# bounded automount attempt. local: just needs to exist as a directory.
 #
 # Names rather than paths is a cheap second property, not the motivation. Since
 # the README invites the assistant to edit aisand.json for packages, config
@@ -109,10 +113,11 @@ show_packages() {
 # name means editing this script.
 host_path_for_mount() {
   case "$1" in
-    ai) echo /ai ;;
+    ai)           echo "network /ai" ;;
+    home-network) echo "local $HOME/home-network" ;;
     *)
       echo "Error: unknown mount name: $1" >&2
-      echo "Known names: ai" >&2
+      echo "Known names: ai home-network" >&2
       exit 1
       ;;
   esac
@@ -397,7 +402,19 @@ fi
 EXTRA_MOUNTS=()
 MOUNT_DESCRIPTIONS=()
 for name in $MOUNT_NAMES; do
-  path="$(host_path_for_mount "$name")"
+  entry="$(host_path_for_mount "$name")"
+  kind="${entry%% *}"
+  path="${entry#* }"
+
+  if [ "$kind" = local ]; then
+    if [ -d "$path" ]; then
+      EXTRA_MOUNTS+=(-v "$path:$path")
+      MOUNT_DESCRIPTIONS+=("$name: $path (local)")
+    else
+      MOUNT_DESCRIPTIONS+=("$name: $path MISSING, omitted -- container has no $path")
+    fi
+    continue
+  fi
 
   # Bounded, because the path may be an autofs trigger for a server that is not
   # reachable from wherever this laptop currently is. Touching it forces the
